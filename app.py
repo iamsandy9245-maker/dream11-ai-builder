@@ -1,15 +1,41 @@
-
 import streamlit as st
 import pandas as pd
 import numpy as np
+import requests
 from scipy.optimize import milp, LinearConstraint, Bounds
-from scipy.sparse import lil_matrix
-from io import BytesIO
 
 st.set_page_config(page_title="Dream11 AI Team Builder", page_icon="🏏", layout="wide")
 
+API_ROOT = "https://api.cricapi.com/v1"
 REQUIRED = ["player", "team", "role", "credits", "projected_points"]
-ROLE_MAP = {"WK": "WK", "BAT": "BAT", "AR": "AR", "BOWL": "BOWL"}
+
+def api_get(endpoint, api_key, **params):
+    url = f"{API_ROOT}/{endpoint}"
+    query = {"apikey": api_key, "offset": 0, **params}
+    response = requests.get(url, params=query, timeout=18)
+    response.raise_for_status()
+    payload = response.json()
+    if payload.get("status") != "success":
+        info = payload.get("info", {})
+        message = info.get("hitsLimit") and "API usage limit may have been reached."
+        raise ValueError(payload.get("message") or message or "Cricket API did not return success.")
+    return payload
+
+def fetch_current_matches(api_key):
+    payload = api_get("currentMatches", api_key)
+    data = payload.get("data", [])
+    if not isinstance(data, list):
+        raise ValueError("Unexpected current-match response format.")
+    return data, payload.get("info", {})
+
+def match_label(match):
+    teams = match.get("teams") or []
+    teams_text = " vs ".join(str(t) for t in teams) if teams else "Teams not listed"
+    name = match.get("name") or teams_text
+    date = match.get("date") or ""
+    status = match.get("status") or "Status unavailable"
+    venue = match.get("venue") or ""
+    return f"{name} | {date} | {status}" + (f" | {venue}" if venue else "")
 
 def validate_players(df):
     missing = [c for c in REQUIRED if c not in df.columns]
@@ -24,20 +50,19 @@ def validate_players(df):
     if "confirmed" not in df:
         df["confirmed"] = True
     else:
-        df["confirmed"] = df["confirmed"].astype(str).str.lower().isin(["true","1","yes","y"])
-    if "form_score" not in df:
-        df["form_score"] = 0.0
-    if "opportunity_score" not in df:
-        df["opportunity_score"] = 0.0
+        df["confirmed"] = df["confirmed"].astype(str).str.lower().isin(["true", "1", "yes", "y"])
     for col in ["form_score", "opportunity_score"]:
+        if col not in df:
+            df[col] = 0.0
         df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0)
     df = df.dropna(subset=["credits", "projected_points"])
-    df = df[df["role"].isin(ROLE_MAP)]
-    df = df[(df["credits"] > 0) & (df["projected_points"] >= 0)]
+    df = df[df["role"].isin(["WK", "BAT", "AR", "BOWL"])]
+    df = df[(df["player"] != "") & (df["team"] != "") & (df["credits"] > 0) & (df["projected_points"] >= 0)]
     if df["player"].duplicated().any():
-        raise ValueError("Player names must be unique in the uploaded player pool.")
+        dupes = df.loc[df["player"].duplicated(), "player"].tolist()
+        raise ValueError("Player names must be unique. Duplicates: " + ", ".join(dupes[:5]))
     if len(df) < 11:
-        raise ValueError("Upload at least 11 valid players.")
+        raise ValueError("At least 11 valid players are required.")
     return df.reset_index(drop=True)
 
 def solve_team(df, max_credits, role_limits, max_from_team, require_confirmed,
@@ -46,68 +71,94 @@ def solve_team(df, max_credits, role_limits, max_from_team, require_confirmed,
     if require_confirmed:
         pool = pool[pool["confirmed"]].copy()
     if len(pool) < 11:
-        raise ValueError("Fewer than 11 eligible players remain. Disable 'Confirmed players only' or add confirmed players.")
+        raise ValueError("Fewer than 11 eligible players remain. Add confirmed players or turn off 'Confirmed players only'.")
     pool["adjusted_points"] = (
         pool["projected_points"]
         + pool["form_score"] * form_weight
         + pool["opportunity_score"] * opportunity_weight
     )
     n = len(pool)
-    # Variables: one binary decision per player.
     rows, lows, highs = [], [], []
-    # Exactly 11 players.
     rows.append(np.ones(n)); lows.append(11); highs.append(11)
-    # Credits.
     rows.append(pool["credits"].to_numpy(float)); lows.append(-np.inf); highs.append(max_credits)
-    # Role constraints.
     for role, (lo, hi) in role_limits.items():
         rows.append((pool["role"].to_numpy() == role).astype(float))
         lows.append(lo); highs.append(hi)
-    # Maximum players from each real-world team.
     for team in pool["team"].unique():
         rows.append((pool["team"].to_numpy() == team).astype(float))
         lows.append(0); highs.append(max_from_team)
-    A = np.vstack(rows)
     result = milp(
         c=-pool["adjusted_points"].to_numpy(float),
         integrality=np.ones(n),
         bounds=Bounds(np.zeros(n), np.ones(n)),
-        constraints=LinearConstraint(A, np.array(lows), np.array(highs)),
-        options={"time_limit": 15}
+        constraints=LinearConstraint(np.vstack(rows), np.array(lows), np.array(highs)),
+        options={"time_limit": 20}
     )
     if not result.success or result.x is None:
-        raise ValueError("No valid XI found. Check credits, role limits, team limit and player pool.")
+        raise ValueError("No valid XI found. Check credits, role limits, max players per team and player pool.")
     chosen = pool.loc[result.x > 0.5].copy()
-    chosen = chosen.sort_values("adjusted_points", ascending=False).reset_index(drop=True)
-    return chosen
+    return chosen.sort_values("adjusted_points", ascending=False).reset_index(drop=True)
 
-def csv_bytes(df):
+def to_csv_bytes(df):
     return df.to_csv(index=False).encode("utf-8")
 
 st.title("🏏 Dream11 AI Team Builder")
-st.caption("Free local MVP • One Small League XI • Upload your player pool and projections")
+st.caption("Mobile-first hybrid workflow • Automatic match discovery + manual player data • One Small League XI")
 
 with st.sidebar:
-    st.header("Match setup")
+    st.header("Team rules")
     fmt = st.selectbox("Match format", ["T10", "T20", "ODI", "Test", "The Hundred"])
-    st.info("The selected format is recorded for your workflow. Dream11 rules and scoring can change; verify the live contest rules before joining.")
     max_credits = st.number_input("Maximum credits", min_value=50.0, max_value=150.0, value=100.0, step=0.5)
-    max_from_team = st.number_input("Maximum players from one team", min_value=1, max_value=11, value=7)
+    max_from_team = st.number_input("Maximum players from one real-world team", min_value=1, max_value=11, value=7)
     require_confirmed = st.checkbox("Confirmed players only", value=False)
-    st.subheader("Role limits")
-    wk_min = st.number_input("WK minimum", 0, 4, 1)
-    wk_max = st.number_input("WK maximum", 0, 4, 4)
-    bat_min = st.number_input("BAT minimum", 0, 6, 3)
-    bat_max = st.number_input("BAT maximum", 0, 6, 6)
-    ar_min = st.number_input("AR minimum", 0, 4, 1)
-    ar_max = st.number_input("AR maximum", 0, 4, 4)
-    bowl_min = st.number_input("BOWL minimum", 0, 6, 3)
-    bowl_max = st.number_input("BOWL maximum", 0, 6, 6)
-    st.caption("These are editable defaults. Match the exact role/roster rules shown in your Dream11 contest.")
+    st.subheader("Role limits — edit to match the contest")
+    wk_min, wk_max = st.number_input("WK minimum", 0, 4, 1), st.number_input("WK maximum", 0, 4, 4)
+    bat_min, bat_max = st.number_input("BAT minimum", 0, 6, 3), st.number_input("BAT maximum", 0, 6, 6)
+    ar_min, ar_max = st.number_input("AR minimum", 0, 4, 1), st.number_input("AR maximum", 0, 4, 4)
+    bowl_min, bowl_max = st.number_input("BOWL minimum", 0, 6, 3), st.number_input("BOWL maximum", 0, 6, 6)
+    st.caption("Always verify the actual contest roster rules; formats and contest rules can differ.")
 
-st.markdown("### 1. Add your match player pool")
-st.write("Download the sample CSV, replace it with the selected match's players, then upload it below.")
-sample = pd.DataFrame([
+st.header("1. Match information")
+st.write("Use automatic match discovery with a CricketData API key, or continue with manual upload only.")
+api_key = st.text_input("CricketData API key (optional)", type="password", help="Stored only for this app session. Do not paste your key into GitHub or share screenshots showing it.")
+matches = []
+api_info = {}
+if api_key:
+    if st.button("🔄 Fetch current matches"):
+        with st.spinner("Fetching current match list..."):
+            try:
+                matches, api_info = fetch_current_matches(api_key.strip())
+                st.session_state["current_matches"] = matches
+                st.session_state["api_info"] = api_info
+                st.session_state["api_error"] = ""
+            except Exception as e:
+                st.session_state["api_error"] = str(e)
+    if st.session_state.get("api_error"):
+        st.error("Automatic match lookup failed: " + st.session_state["api_error"])
+    saved_matches = st.session_state.get("current_matches", [])
+    if saved_matches:
+        labels = [match_label(m) for m in saved_matches]
+        selected_idx = st.selectbox("Select a current match", range(len(labels)), format_func=lambda i: labels[i])
+        selected_match = saved_matches[selected_idx]
+        st.session_state["selected_match_name"] = selected_match.get("name") or labels[selected_idx]
+        st.session_state["selected_match_id"] = selected_match.get("id", "")
+        st.success("Match list loaded. Check the match name, teams and status before continuing.")
+        teams = selected_match.get("teams") or []
+        if teams:
+            st.write("**Teams:** " + " vs ".join(str(t) for t in teams))
+        if selected_match.get("venue"):
+            st.write("**Venue:** " + str(selected_match.get("venue")))
+        if selected_match.get("status"):
+            st.write("**Status:** " + str(selected_match.get("status")))
+        info = st.session_state.get("api_info", {})
+        if info:
+            st.caption(f"API usage reported: {info.get('hitsToday', 'n/a')} / {info.get('hitsLimit', 'n/a')} hits today.")
+else:
+    st.info("No API key entered. Manual workflow remains available below.")
+
+st.header("2. Player pool — manual upload")
+st.write("Upload a CSV containing the players in this contest, their Dream11 credits, roles and your projected points. Automatic current-match discovery does not provide Dream11 credits or a confirmed fantasy squad.")
+template = pd.DataFrame([
     ["Player A","Team 1","WK",8.5,45,True,2,2],
     ["Player B","Team 1","BAT",9.0,55,True,3,2],
     ["Player C","Team 1","BAT",8.5,48,True,1,2],
@@ -121,52 +172,53 @@ sample = pd.DataFrame([
     ["Player K","Team 2","BOWL",8.5,44,True,1,3],
     ["Player L","Team 2","BOWL",8.0,39,True,0,2],
 ], columns=["player","team","role","credits","projected_points","confirmed","form_score","opportunity_score"])
-st.download_button("⬇️ Download sample player CSV", csv_bytes(sample), "dream11_player_template.csv", "text/csv")
-
-uploaded = st.file_uploader("Upload player CSV", type=["csv"])
+st.download_button("⬇️ Download CSV template", to_csv_bytes(template), "dream11_player_template.csv", "text/csv")
+uploaded = st.file_uploader("Upload your match player CSV", type=["csv"])
 if uploaded:
     try:
         raw = pd.read_csv(uploaded)
-        st.markdown("### 2. Review and edit player data")
-        edited = st.data_editor(raw, num_rows="dynamic", use_container_width=True, key="player_editor")
-        st.caption("Roles must be WK, BAT, AR or BOWL. projected_points is your expected fantasy score, not a guaranteed result.")
-        if st.button("🚀 Generate my Small League team", type="primary", use_container_width=True):
+        edited = st.data_editor(raw, num_rows="dynamic", use_container_width=True)
+        st.caption("Required: player, team, role (WK/BAT/AR/BOWL), credits, projected_points. Optional: confirmed, form_score, opportunity_score.")
+        if st.button("🏏 Generate one Small League XI", type="primary", use_container_width=True):
             players = validate_players(edited)
-            limits = {
-                "WK": (int(wk_min), int(wk_max)),
-                "BAT": (int(bat_min), int(bat_max)),
-                "AR": (int(ar_min), int(ar_max)),
-                "BOWL": (int(bowl_min), int(bowl_max))
-            }
+            limits = {"WK": (int(wk_min), int(wk_max)), "BAT": (int(bat_min), int(bat_max)),
+                      "AR": (int(ar_min), int(ar_max)), "BOWL": (int(bowl_min), int(bowl_max))}
             for role, (lo, hi) in limits.items():
                 if lo > hi:
                     raise ValueError(f"{role}: minimum cannot exceed maximum.")
             team = solve_team(players, max_credits, limits, int(max_from_team),
-                              require_confirmed, form_weight=0.5, opportunity_weight=0.5)
+                              require_confirmed, 0.5, 0.5)
             st.session_state["generated_team"] = team
-            st.session_state["format"] = fmt
+            st.session_state["generated_format"] = fmt
+            st.session_state["generated_match"] = st.session_state.get("selected_match_name", "Manually supplied match")
     except Exception as e:
         st.error(str(e))
 
 if "generated_team" in st.session_state:
     team = st.session_state["generated_team"].copy()
-    st.markdown("---")
-    st.markdown(f"## 3. Your {st.session_state.get('format','')} Small League XI")
-    captain = team.iloc[0]["player"]
-    vice = team.iloc[1]["player"]
+    st.divider()
+    st.header("3. Your selected Small League XI")
+    st.caption(f"Format: {st.session_state.get('generated_format', fmt)} • Match: {st.session_state.get('generated_match', 'Not specified')}")
     team["C/VC"] = ""
-    team.loc[team.index[0], "C/VC"] = "C"
-    team.loc[team.index[1], "C/VC"] = "VC"
-    display_cols = ["player","team","role","credits","projected_points","adjusted_points","C/VC"]
-    st.dataframe(team[display_cols], use_container_width=True, hide_index=True)
-    c1,c2,c3 = st.columns(3)
-    c1.metric("Players", len(team))
-    c2.metric("Credits used", f"{team['credits'].sum():.1f}")
-    c3.metric("Projected points", f"{team['projected_points'].sum():.1f}")
-    st.success(f"Captain: {captain}  •  Vice-captain: {vice}")
-    st.download_button("⬇️ Download selected XI", csv_bytes(team[display_cols]), "dream11_selected_team.csv", "text/csv")
-    st.warning("This is an optimization based on the inputs you supplied, not a prediction or guarantee of winnings. Recheck the official playing XI, credits, role tags and contest rules immediately before entry.")
-else:
-    st.info("Upload a player CSV to begin. The sample file shows the required columns and format.")
-st.markdown("---")
-st.caption("Small League approach: optimize the supplied expected-points estimates under roster constraints. Improve projections with verified role, batting position, expected overs, recent form, venue and toss information.")
+    if len(team) >= 2:
+        team.loc[0, "C/VC"] = "C"
+        team.loc[1, "C/VC"] = "VC"
+    st.dataframe(team[["player","team","role","credits","projected_points","adjusted_points","C/VC"]],
+                 use_container_width=True, hide_index=True)
+    a, b, c = st.columns(3)
+    a.metric("Players", len(team))
+    b.metric("Credits", f"{team['credits'].sum():.1f}")
+    c.metric("Projected points", f"{team['projected_points'].sum():.1f}")
+    st.success(f"Captain: {team.iloc[0]['player']} • Vice-captain: {team.iloc[1]['player']}")
+    st.download_button("⬇️ Download selected XI", to_csv_bytes(team), "dream11_selected_team.csv", "text/csv")
+    st.warning("This is a mathematical selection from your supplied player projections, not a guaranteed result. Confirm the official XI, roles, credits, toss, and contest rules before entry.")
+
+with st.expander("Data coverage and limitations"):
+    st.markdown("""
+- **Automatic:** fetches a current-match list and basic match details from CricketData when you provide your own API key.
+- **Manual:** you still upload the contest player pool, Dream11 roles, credits, confirmation status and projections.
+- CricketData advertises a lifetime-free API allowance of 100 hits/day. Its detailed Fantasy APIs (fantasy squad, fantasy scorecard and ball-by-ball) are not included in the Lifetime Free plan.
+- This app does not scrape protected websites, log into Dream11, or submit a contest entry.
+- The format selector does not automatically change scoring rules. A separate verified scoring module is needed for each format.
+""")
+st.caption("Keep API keys private. Never commit them to GitHub. Match data can be delayed or incomplete; verify against official scorecards and confirmed team announcements.")

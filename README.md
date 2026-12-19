@@ -1,59 +1,36 @@
-# Dream11 AI Team Builder — Free MVP
+# Dream11 AI Team Builder v2
 
-A local Streamlit application that selects one fantasy cricket XI from a user-supplied player pool.
+## What's new
+- Optional automatic current-match discovery using a CricketData API key.
+- Manual player CSV upload remains available as fallback.
+- The optimizer still selects one XI under configured role, credit and team constraints.
 
-## Requirements
-- Windows 10/11
-- Python 3.10–3.13 recommended
-- Internet only for initial package installation
+## Deploy/update using Android only
+1. Open your GitHub repository: `https://github.com/iamsandy9245-maker/dream11-ai-builder`
+2. Open `app.py`.
+3. Tap the pencil/Edit icon.
+4. Select all existing code, replace it with the contents of the new `app.py` file, then commit the change.
+5. Open `requirements.txt`, edit it, and replace its contents with the new requirements file, then commit.
+6. Streamlit Community Cloud should detect the GitHub commits and rebuild the app automatically.
 
-## Install and run (Windows PowerShell)
-1. Extract `dream11_ai_team_builder.zip`.
-2. Open the extracted folder.
-3. In the folder address bar, type `powershell` and press Enter.
-4. Run:
+If mobile GitHub editing is difficult, use the repository's Add file > Upload files route and upload the new files, choosing to replace existing files when GitHub prompts.
 
-```powershell
-py -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-pip install -r requirements.txt
-streamlit run app.py
-```
+## Automatic data source
+CricketData offers a lifetime-free API allowance of 100 hits/day for its free package. The free plan includes basic match/current-match data. Its Fantasy APIs (squad, fantasy scorecard and ball-by-ball) are paid-plan features. Therefore v2 can automatically discover current matches and basic match information, but still requires a manual player CSV for Dream11 credits, fantasy roles, confirmed XI and projected points.
 
-If PowerShell blocks activation, run:
-```powershell
-Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
-.\.venv\Scripts\Activate.ps1
-```
+Get an API key: https://cricketdata.org/signup.aspx
 
-Streamlit opens the app in your browser, usually at http://localhost:8501.
-
-## Player CSV columns
-Required:
-- `player`: unique player name
-- `team`: real-world team name
-- `role`: exactly WK, BAT, AR or BOWL
-- `credits`: credits shown in the contest
-- `projected_points`: your estimated fantasy points for this match
+## Player CSV
+Required columns:
+- player
+- team
+- role (WK, BAT, AR, BOWL)
+- credits
+- projected_points
 
 Optional:
-- `confirmed`: true/false; used by the confirmed-only filter
-- `form_score`: a relative form score (0–10 is a practical scale)
-- `opportunity_score`: a relative role/opportunity score (0–10 is a practical scale)
+- confirmed
+- form_score
+- opportunity_score
 
-The optimizer uses:
-`adjusted_points = projected_points + 0.5 × form_score + 0.5 × opportunity_score`
-
-It then maximizes the XI's adjusted score subject to roster, credit and team constraints. Captain and vice-captain are assigned to the top two selected players by adjusted score.
-
-## Important limitations
-- This MVP does not automatically fetch live player pools, confirmed XIs, credits, tosses, pitch reports or scorecards.
-- It does not log into Dream11 or submit teams.
-- Format selection is for organization; it does not automatically change the platform's scoring rules.
-- Dream11 contest constraints and player roles can change. Verify the current contest rules and configure the sidebar to match them.
-- Test cricket and The Hundred may have different contest availability and rules.
-- Projections are estimates, not guaranteed outcomes.
-
-## Next development stage
-Add a trusted data provider or official/manual scorecard ingestion, a format-specific scoring calculator, player opportunity modelling, and an audit log. Do not scrape private endpoints or bypass platform protections.
+Do not put API keys in GitHub. Enter the key in the password field inside the app. This MVP does not log into Dream11 or submit teams. Verify all player information and contest rules manually.
